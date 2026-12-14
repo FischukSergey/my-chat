@@ -3,7 +3,7 @@
 Документ — living architecture: цели, принятые решения и фактическое устройство системы.  
 Детальные задачи и DoD — в `docs/sprint-N-plan.md` / `docs/sprint-N-checklist.md`. Контракты API — в `docs/api-sprint-N.md`.
 
-**Статус (2026-09):** спринты **1–8, 10–11 DONE**. **9** (at-rest encryption) — PLANNED, отложен. Prod: **https://beepru.ru**.
+**Статус (2026-12-14):** спринты **1–8, 10–11 DONE**. **12A → 12B → 12C** — PLANNED (аудит `b140134`, сверка в `docs/sprint-12-plan.md`). **13** и **14** — PLANNED следом. **9** (at-rest) — PLANNED, после 12C. Prod: **https://beepru.ru**. Код по аудиту ещё не менялся.
 
 ---
 
@@ -54,7 +54,7 @@
 2. A отправляет сообщение в `main-service`; статус `sent`, receipts создаются.
 3. Если B онлайн — событие по WebSocket (`message_new` и др.).
 4. Если B офлайн — задача в `notification_outbox` → worker шлёт push (целевой путь: Web Push / VAPID).
-5. При `mark_read` — пересчёт unread, `badge_updated` по WS; TTL стартует от первого чтения (`expires_at = read_at + ttl`).
+5. При `mark_read` получателя — пересчёт unread, `badge_updated` по WS; TTL стартует от первого чтения (`expires_at = read_at + ttl`). Автор и посторонний read не принимают (цель 12A; на `b140134` проверка получателя ещё отсутствует).
 6. `message-expirer` удаляет просроченные сообщения и шлёт `message_deleted`.
 
 ### 2.3 Принятые инфраструктурные решения
@@ -67,8 +67,17 @@
 | Prod edge | Nginx :80/:443, path-based routing на одном домене |
 | Домен | `beepru.ru` |
 | Образы | Сборка на VPS (`docker compose build`), без внешнего registry |
-| CD | GitHub Actions → SSH → `git pull` + compose up + `nginx -s reload` |
-| Секреты | `/opt/my-chat/.env` на VPS; GitHub Secrets для SSH; в git только `.env.example` |
+| CD | Сейчас: GitHub Actions → SSH → `git pull origin main` + compose up + `nginx -s reload`. Цель Sprint 12C: выкладка SHA, прошедшего CI, health gate, откат образа |
+| Секреты | `/opt/my-chat/.env` на VPS; GitHub Secrets для SSH; в git только `.env.example`. Разделение env по сервисам — Sprint 12C |
+
+### 2.4 Инварианты сообщений
+
+Зафиксированы при сверке аудита 14.12.2026 (`docs/sprint-12-plan.md` §3). Персональный TTL и TTL диалога не добавляются.
+
+- TTL задаёт `chat.message_ttl_seconds`. `0` выключает таймер. В момент первого read получателя `expires_at = read_at + ttl`. Повторный read и смена конфига уже записанный `expires_at` не меняют.
+- Сервер авторитетен для read, delivered, delete, expiry и unread. Истёкшие и soft-deleted строки не отдаются клиенту, даже если expirer задержался (цель 12B; на `b140134` список фильтрует только `deleted_at`).
+- Только участники диалога видят его сообщения. Автор удаляет только своё, у обоих. Soft-delete не стирает `body` и backup. Физическое уничтожение и at-rest — Sprint 9, без обещания удалить скриншоты и уже скопированный текст.
+- Повтор запроса не создаёт второе сообщение и не воскрешает удалённое (`client_message_id` — цель 12B).
 
 ---
 
@@ -220,7 +229,7 @@ Unread badge считается запросами по receipts/messages — о
 1. TTL задаётся глобально: `chat.message_ttl_seconds` (**0 = выкл**). Prod: **60s**; local example: **300s**.
 2. Семантика: таймер стартует **после первого `mark_read`**, не при создании (`expires_at = read_at + ttl`); событие `message_ttl_started`.
 3. `message-expirer` (тикер ~10s, batch 100): soft-delete + `message_deleted` через `ws_event_outbox`.
-4. Клиенты удаляют сообщение с экрана (локально по `expires_at` и по `message_deleted`); reconnect / resume PWA перечитывают историю (`loadChatHistory`) — soft-delete не возвращает истёкшие. Pull-to-refresh в ленте нет (standalone PWA не даёт системный жест).
+4. Клиенты убирают сообщение с экрана по локальному `expires_at` и по `message_deleted`. Reconnect перечитывает историю. На `b140134` история скрывает только `deleted_at`; строка с наступившим `expires_at` видна, пока expirer её не пометит. Скрытие до expirer — Sprint 12B. Pull-to-refresh в ленте нет.
 
 ---
 
@@ -232,6 +241,8 @@ Unread badge считается запросами по receipts/messages — о
 - rate limit на login;
 - валидация входа; bcrypt для паролей;
 - секреты вне git; CORS allowlist (prod: `https://beepru.ru`).
+
+Подтверждено аудитом и ещё не закрыто кодом (Sprint 12A): `MarkRead` без проверки получателя; ротация refresh без `RowsAffected`; JWT в query и в `$request` access-лога; `InsecureSkipVerify` у WS; разбор JWT принимает любой HMAC и токен без `exp`.
 
 Отложено / не в scope сейчас:
 - полноценный RBAC (`user`/`admin`/`service-account`);
@@ -307,8 +318,8 @@ PWA на Home Screen, Web Push (VAPID), badge + `badge_sync`, device binding, lo
 
 Детали: `docs/sprint-8-plan.md`, `docs/sprint-8-checklist.md`, `docs/api-sprint-8.md`.
 
-### Sprint 9 — PLANNED (message encryption at-rest), отложен
-AES-256-GCM envelope (Вариант A): ciphertext в БД, plaintext только в памяти сервиса и у клиента по TLS. Не E2EE. Hard-delete/purge — вне scope. Не смешивать с Sprint 10.
+### Sprint 9 — PLANNED (message encryption at-rest), после 12C
+AES-256-GCM envelope (Вариант A): ciphertext в БД, plaintext только в памяти сервиса и у клиента по TLS. Не E2EE. Hard-delete/purge по-прежнему вне DoD (CR-017): soft-delete не уничтожает body и backup. В модель угроз входит plaintext `preview` в `notification_outbox` (CR-013); на экран push этот preview не выводится. Не смешивать с 12A–12C.
 
 Детали: `docs/sprint-9-plan.md`, `docs/sprint-9-checklist.md`, `docs/api-sprint-9.md`.
 
@@ -321,6 +332,26 @@ AES-256-GCM envelope (Вариант A): ciphertext в БД, plaintext толь�
 Пак в `mobile/public/stickers/` (16 Fluent Emoji 3D PNG); `body` = `sticker:{pack}/{id}`; без новых HTTP-роутов и без S3. Клиент рисует картинку и подменяет Home preview на «Стикер». Known limitations: `docs/known-limitations-sprint-11.md`.
 
 Детали: `docs/sprint-11-plan.md`, `docs/sprint-11-checklist.md`, `docs/api-sprint-11.md`.
+
+### Sprint 12 — PLANNED (аудит безопасности и согласованности)
+
+Внешний аудит 13.12.2026 сверен с HEAD `b140134` 14.12.2026. Матрица «подтверждён / поправка» — `docs/sprint-12-plan.md`. Код ещё не менялся.
+
+- **12A** — MarkRead только получатель, одна ротация refresh, лог без query, снятие Docker socket у reloader, Origin и разбор JWT, logout своей сессии.
+- **12B** — транзакции send/read/delete, `client_message_id`, скрытие истёкших до expirer, delivered по успешной записи и ACK.
+- **12C** — CD по SHA, секреты по сервисам, health worker, backup/restore, `task lint` без `--fix`, rate limit за доверенным proxy, frontend CI.
+
+Черновик контракта: `docs/api-sprint-12.md`.
+
+### Sprint 13 — PLANNED (доставка и курсор)
+
+CR-008, CR-019, CR-022: эксклюзивный claim `ws_event_outbox`, составной курсор истории, сверка после reconnect. At-least-once, не exactly-once.
+
+### Sprint 14 — PLANNED (секреты клиента)
+
+CR-011: изолированное хранение refresh, медленный verifier, WebAuthn. Окно plaintext refresh — узкая задача 12A, не весь Sprint 14.
+
+Продуктовые ответы, реакции и индикатор набора в план спринтов не поставлены.
 
 ---
 
@@ -348,14 +379,21 @@ AES-256-GCM envelope (Вариант A): ciphertext в БД, plaintext толь�
    → HTTP 404/410 → деактивировать подписку в БД.
 
 8. **Plaintext body в дампах БД**  
-   → Sprint 9: at-rest AES-GCM; ключ отдельно от БД; не путать с E2EE.
+   → Sprint 9: at-rest AES-GCM; ключ отдельно от БД; не путать с E2EE. Preview в outbox — та же модель (CR-013).
+
+9. **Доступ к read, гонка refresh, JWT в логе, Docker socket**  
+   → Sprint 12A. На `b140134` это подтверждено сверкой, не закрыто кодом.
+
+10. **Частичный send и ложный delivered**  
+   → Sprint 12B. `Hub.Send` сейчас истинен при любом зарегистрированном сокете.
 
 ---
 
 ## 15) Что делать сейчас (фокус)
 
-1. **Sprint 9** — at-rest encryption сообщений (после 7/8; не смешивать DoD).
-2. Хвосты Sprint 6/7/8 known-limitations — по приоритету (unregister devices, CountUnread vs deleted_at, WebAuthn 8.1).
-3. Не переоткрывать Sprint 1–5; infra — поверх `deploy/prod/`.
+1. **Sprint 12A** — security hardening по `docs/sprint-12a-checklist.md`. 12B и 12C строго следом.
+2. **Sprint 9** — at-rest после 12C. Purge тела не входит в DoD.
+3. **Sprint 13 / 14** — после соответствующих зависимостей (12B и 12A).
+4. Не переоткрывать Sprint 1–5 и не пушить `main` ради аудита: CD выкатывает текущий `main`.
 
 Операционные скиллы: `.cursor/skills/local-dev`, `prod-deploy`, `sprint-work`.
